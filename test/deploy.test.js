@@ -231,23 +231,75 @@ describe('--dry-run', () => {
   })
 })
 
-describe('the branch guard', () => {
-  it('exits 0 before building on a branch that is not main', () => {
-    for (const branch of ['feature', '']) {
-      const { code, steps, out } = run({
-        argv: ['staging'],
-        env: { ...stagingEnv, WORKERS_CI_BRANCH: branch },
-        fake: { build: cgStagingBuild },
+/**
+ * What Workers Builds sets, by how the build was started (LOSRC/cradle trial #238): a push to
+ * `main` or an API build started with a commit and branch `main` set `WORKERS_CI_BRANCH=main`; an
+ * API build started with a commit alone sets the variable to the empty string; a branch build
+ * sets the branch's name. Only a deploy by hand leaves the variable unset.
+ */
+const guardTargets = [
+  { environment: 'staging', env: stagingEnv, build: cgStagingBuild },
+  { environment: 'production', env: productionEnv, build: cgProductionBuild },
+]
+
+describe.each(guardTargets)('the branch guard, $environment', ({ environment, env, build }) => {
+  /** @param {string | undefined} branch */
+  const withBranch = (branch) => {
+    const { WORKERS_CI_BRANCH: _branch, ...rest } = env
+    return branch === undefined ? rest : { ...rest, WORKERS_CI_BRANCH: branch }
+  }
+
+  it.each(['feature', 'feature/api-build', 'refs/heads/main', 'Main', 'main ', 'master'])(
+    'deploys nothing, building nothing, for the branch build %j',
+    (branch) => {
+      const { code, steps, out, err } = run({
+        argv: [environment],
+        env: withBranch(branch),
+        fake: { build },
       })
       expect(code).toBe(0)
+      expect(err).toEqual([])
       expect(steps).toEqual([])
-      expect(out[0]).toContain("branch builds don't deploy to staging")
-    }
+      expect(out).toHaveLength(1)
+      expect(out[0]).toContain(`branch builds don't deploy to ${environment}`)
+    },
+  )
+
+  it('deploys nothing for an empty branch: an API build started with a commit alone', () => {
+    const { code, steps, out } = run({ argv: [environment], env: withBranch(''), fake: { build } })
+    expect(code).toBe(0)
+    expect(steps).toEqual([])
+    expect(out[0]).toContain(`branch builds don't deploy to ${environment}`)
+  })
+
+  it('skips a branch build with --dry-run too', () => {
+    const { code, steps } = run({
+      argv: [environment, '--dry-run'],
+      env: withBranch('feature'),
+      fake: { build },
+    })
+    expect(code).toBe(0)
+    expect(steps).toEqual([])
+  })
+
+  it('deploys an API build started with a commit and branch main, as it does a push to main', () => {
+    const { code, steps, err } = run({ argv: [environment], env: withBranch('main'), fake: { build } })
+    expect(err).toEqual([])
+    expect(code).toBe(0)
+    expect(steps).toEqual([
+      'astro build',
+      'wrangler deploy --dry-run',
+      expect.stringMatching(/^emdash migrate/),
+      'wrangler deploy',
+      expect.stringMatching(/^emdash migrate/),
+    ])
   })
 
   it('goes on when WORKERS_CI_BRANCH is unset (a deploy by hand)', () => {
-    const { WORKERS_CI_BRANCH: _branch, ...env } = stagingEnv
-    expect(run({ argv: ['staging'], env, fake: { build: cgStagingBuild } }).code).toBe(0)
+    const { code, steps } = run({ argv: [environment], env: withBranch(undefined), fake: { build } })
+    expect(code).toBe(0)
+    expect(steps).toContain('astro build')
+    expect(migratedOrUploaded(steps).length).toBeGreaterThan(0)
   })
 })
 
